@@ -19,40 +19,29 @@ COLS = list(range(1, 13))
 
 
 def find_grid_centers(gray):
-    """Detect tube ring positions via Hough circles, cluster into 12x8 grid."""
+    """Detect tube ring positions via Hough circles, fit a regular 12x8 grid."""
     circles = cv2.HoughCircles(
         gray, cv2.HOUGH_GRADIENT, dp=1, minDist=100,
         param1=80, param2=30, minRadius=50, maxRadius=120
     )
     if circles is None:
         raise RuntimeError("No circles found — check that the image contains a 96-well plate.")
-    circles = np.round(circles[0]).astype(int)
-    cx = circles[:, 0].astype(float)
-    cy = circles[:, 1].astype(float)
+    cx = circles[0][:, 0].astype(float)
+    cy = circles[0][:, 1].astype(float)
 
-    def cluster_1d(values, k):
-        centers = np.linspace(values.min(), values.max(), k)
-        for _ in range(200):
-            labels = np.argmin(np.abs(values[:, None] - centers[None, :]), axis=1)
-            new_centers = np.array([
-                values[labels == i].mean() if (labels == i).any() else centers[i]
-                for i in range(k)
-            ])
-            if np.allclose(centers, new_centers):
-                break
-            centers = new_centers
-        return np.sort(centers)
+    def fit_regular_grid(values, k):
+        """Fit k evenly-spaced grid lines to detected 1D positions.
 
-    col_centers = cluster_1d(cx, 12)
-    row_centers = cluster_1d(cy, 8)
+        Uses the min/max range as anchors (robust when a few circles are missing
+        from interior positions but outer columns/rows are detected).
+        """
+        spacing = (values.max() - values.min()) / (k - 1)
+        return values.min() + spacing * np.arange(k)
+
+    col_centers = fit_regular_grid(cx, 12)
+    row_centers = fit_regular_grid(cy, 8)
     return col_centers, row_centers
 
-
-def nearest_well(x, y, col_centers, row_centers):
-    """Return (row_idx, col_idx) for the grid cell nearest to (x, y)."""
-    ci = int(np.argmin(np.abs(col_centers - x)))
-    ri = int(np.argmin(np.abs(row_centers - y)))
-    return ri, ci
 
 
 def image_variants(gray):
@@ -67,27 +56,36 @@ def image_variants(gray):
     denoised = cv2.fastNlMeansDenoising(gray, h=8)
     yield "denoise_sharp", cv2.filter2D(denoised, -1, sharp_k)
 
-    lut = np.array([min(255, int(((i / 255) ** 0.5) * 255)) for i in range(256)], dtype=np.uint8)
-    yield "gamma", cv2.LUT(gray, lut)
+    # Brighten shadows (helps underexposed wells)
+    lut_bright = np.array([min(255, int(((i / 255) ** 0.5) * 255)) for i in range(256)], dtype=np.uint8)
+    yield "gamma_bright", cv2.LUT(gray, lut_bright)
+
+    # Compress highlights (helps overexposed/LED-adjacent wells)
+    lut_dark = np.array([int((i / 255) ** 2.0 * 255) for i in range(256)], dtype=np.uint8)
+    yield "gamma_dark", cv2.LUT(gray, lut_dark)
 
 
-def scan_image(image, scale, col_centers, row_centers, well_reads):
-    """Scan a preprocessed, already-upscaled image; populate well_reads dict."""
-    for binarizer in [zxingcpp.Binarizer.LocalAverage, zxingcpp.Binarizer.GlobalHistogram]:
-        results = zxingcpp.read_barcodes(
-            image,
-            formats=zxingcpp.BarcodeFormat.DataMatrix,
-            binarizer=binarizer,
-        )
-        for r in results:
-            if not r.text:
-                continue
-            cx = (r.position.top_left.x + r.position.bottom_right.x) / 2 / scale
-            cy = (r.position.top_left.y + r.position.bottom_right.y) / 2 / scale
-            ri, ci = nearest_well(cx, cy, col_centers, row_centers)
-            well = f"{ROWS[ri]}{COLS[ci]}"
-            if well not in well_reads:
-                well_reads[well] = r.text
+def scan_well_crop(crop):
+    """Try every preprocessing variant and both binarizers on a single well crop.
+
+    ZXing fails when the code occupies most of the frame, so we downscale rather
+    than upscale, and add a small border to give the finder pattern room.
+    Both 0.5x and 0.75x are tried because optimal scale varies with illumination.
+    """
+    bordered_base = cv2.copyMakeBorder(crop, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=0)
+    for _name, variant in image_variants(bordered_base):
+        for scale in [0.5, 0.75]:
+            small = cv2.resize(variant, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            for binarizer in [zxingcpp.Binarizer.LocalAverage, zxingcpp.Binarizer.GlobalHistogram]:
+                results = zxingcpp.read_barcodes(
+                    small,
+                    formats=zxingcpp.BarcodeFormat.DataMatrix,
+                    binarizer=binarizer,
+                )
+                for r in results:
+                    if r.text:
+                        return r.text
+    return ""
 
 
 def read_plate(image_path):
@@ -95,6 +93,7 @@ def read_plate(image_path):
     if img is None:
         sys.exit(f"Cannot load image: {image_path}")
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
 
     print("Detecting well grid...", end=" ", flush=True)
     col_centers, row_centers = find_grid_centers(gray)
@@ -102,16 +101,52 @@ def read_plate(image_path):
     row_sp = np.median(np.diff(row_centers))
     print(f"OK  (col spacing {col_sp:.0f}px, row spacing {row_sp:.0f}px)")
 
-    well_reads = {}
+    # Crop half-extents: slightly more than half the spacing so adjacent wells don't bleed in
+    half_w = int(col_sp * 0.55)
+    half_h = int(row_sp * 0.55)
 
-    scale = 2
-    for name, variant in image_variants(gray):
-        upscaled = cv2.resize(variant, None, fx=scale, fy=scale, interpolation=cv2.INTER_LANCZOS4)
-        before = len(well_reads)
-        scan_image(upscaled, scale, col_centers, row_centers, well_reads)
-        added = len(well_reads) - before
-        if added:
-            print(f"  {name:15s}: +{added:2d} wells  (total {len(well_reads)})")
+    print("Scanning wells...", flush=True)
+    well_reads = {}
+    for ri, row_letter in enumerate(ROWS):
+        for ci, col_num in enumerate(COLS):
+            cx = int(round(col_centers[ci]))
+            cy = int(round(row_centers[ri]))
+            x1, x2 = max(0, cx - half_w), min(w, cx + half_w)
+            y1, y2 = max(0, cy - half_h), min(h, cy + half_h)
+            crop = gray[y1:y2, x1:x2]
+            text = scan_well_crop(crop)
+            well = f"{row_letter}{col_num}"
+            if text:
+                well_reads[well] = text
+
+    # Second pass: retry failed wells with positional shifts to compensate
+    # for any grid centre estimate that landed off the true barcode centre.
+    # Dense raster scan over ±35% of well spacing with ~12% step size.
+    n1 = max(15, int(min(col_sp, row_sp) * 0.12))
+    n2 = max(30, int(min(col_sp, row_sp) * 0.35))
+    axis = list(range(-n2, n2 + 1, n1))
+    if 0 not in axis:
+        axis.append(0)
+    axis.sort()
+    shifts = [(dx, dy) for dx in axis for dy in axis if (dx, dy) != (0, 0)]
+
+    failed = [(ri, ci, f"{ROWS[ri]}{COLS[ci]}")
+              for ri in range(8) for ci in range(12)
+              if f"{ROWS[ri]}{COLS[ci]}" not in well_reads]
+    if failed:
+        print(f"  retrying {len(failed)} wells with position shifts...", flush=True)
+        for ri, ci, well in failed:
+            cx = int(round(col_centers[ci]))
+            cy = int(round(row_centers[ri]))
+            for dx, dy in shifts:
+                x1 = max(0, cx + dx - half_w)
+                x2 = min(w, cx + dx + half_w)
+                y1 = max(0, cy + dy - half_h)
+                y2 = min(h, cy + dy + half_h)
+                text = scan_well_crop(gray[y1:y2, x1:x2])
+                if text:
+                    well_reads[well] = text
+                    break
 
     # Build ordered results: all 96 wells, empty string for no-reads
     results = []
