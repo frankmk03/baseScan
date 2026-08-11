@@ -448,6 +448,11 @@ def grab_one_frame(dev, chunk_timeout_ms=5000, max_chunks=48):
     Each USB bulk transfer is up to 65,536 bytes.  One full-res frame is
     48 × 65,536 = 3,145,728 bytes (2048 × 1536 × 1 byte/pixel).
     """
+    # Guard against stale EP 0x88 data (e.g. left behind by a drain that
+    # timed out too early on this platform's USB backend) bleeding into
+    # this frame's chunks.
+    _flush_ep88(dev)
+
     # Step 1: two CMD_POLL_FRAME (a3) triggers
     for _ in range(2):
         dev.write(EP_CMD_OUT, CMD_POLL_FRAME)

@@ -23,7 +23,6 @@ import usb.core
 import serial
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).parent.parent / "Camera"))
 from uk1275_camera import (
     open_device, init_camera, arm_capture, exposure_setup,
     grab_one_frame, decode_frame, get_device_address,
@@ -190,7 +189,10 @@ def main():
                 continue
 
             empty_frames = 0
-            print(f"  Got {len(raw):,} bytes in {elapsed:.2f} s")
+            expected_bytes = FRAME_WIDTH * FRAME_HEIGHT
+            print(f"  Got {len(raw):,} bytes in {elapsed:.2f} s"
+                  + ("" if len(raw) == expected_bytes
+                     else f"  ** WARNING: expected {expected_bytes:,} bytes **"))
 
             stem = f"uk1275_{time.strftime('%Y%m%d_%H%M%S')}"
             out  = save_image(raw, stem)
