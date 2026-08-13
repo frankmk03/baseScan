@@ -4,9 +4,10 @@ Read DataMatrix barcodes from a 96-well plate image and export to CSV.
 Grid: 8 rows (A-H) x 12 columns (1-12), top-left = A1.
 
 Usage:
-    python3 read_barcodes.py [image.png]
+    python3 read_barcodes.py [image.png] [--origin {top-left,top-right,bottom-left,bottom-right}]
 """
 
+import argparse
 import sys
 import csv
 import cv2
@@ -221,17 +222,27 @@ def find_latest_image(directory):
     return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("image", nargs="?", help="Image to read (default: most recently modified image in this directory)")
+    p.add_argument("--origin", default="top-left",
+                   choices=["top-left", "top-right", "bottom-left", "bottom-right"],
+                   help="Corner of the image where A1 actually is (default: top-left)")
+    return p.parse_args()
+
+
 def main():
-    if len(sys.argv) > 1:
-        image_path = Path(sys.argv[1])
-    else:
-        image_path = find_latest_image(Path(__file__).parent)
+    args = parse_args()
+    image_path = Path(args.image) if args.image else find_latest_image(Path(__file__).parent)
+    if not args.image:
         print(f"Auto-detected: {image_path.name}")
 
     out_path = image_path.with_suffix(".csv")
 
     print(f"Image: {image_path.name}")
     results = read_plate(image_path)
+    results = reorient_plate(results, args.origin)
     write_csv(results, out_path)
 
 
