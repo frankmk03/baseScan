@@ -1,0 +1,61 @@
+Sensor
+  Red - 5V and LED anode 
+  Blue - Sensor Reciever, Voltage increases with tray or light presence
+  Yellow - LED Cathode
+
+LED Strips
+  Programmable LED Strips
+  Off if not detected
+  On if one sensor detecting
+
+ESP32 CAM Freenove 
+  take 1080p photo
+  export image to directory  
+
+1. Capture (trigger_capture.py)
+An IR sensor detects when a plate is slid into place and tells the camera to grab one photo — a flat grayscale 
+image of the whole 8×12 plate from directly above, lit by the LED ring.
+
+2. Find the grid (find_grid_centers)
+The code needs to know where each of the 96 wells sits in the photo. Instead of trying to find each tube individually, 
+it takes a shortcut: each well shows up as a brighter patch (tube + label) against a nearly pitch-black background. 
+So it blurs the image slightly (to smooth away the barcode's fine detail) and adds up brightness across each row and 
+each column, like squinting at the photo until only "bright band vs. dark gap" is left. That produces 8 brightness 
+peaks going down the image (the rows) and 12 going across (the columns) — those peaks are the well centers. This is 
+the part I rebuilt a few messages back, replacing a shape-detector (Hough circles) that kept missing tubes at the edges.
+
+3. Crop each well
+With the grid located, the code cuts out a small square around each of the 96 predicted centers — just that one tube's label, 
+nothing else.
+
+4. Try to decode each crop (scan_well_crop)
+Reading a DataMatrix code (the small black/white barcode square) isn't always a one-shot deal — lighting varies, some 
+labels are shinier or dimmer than others. So for each well the code doesn't just try once: it runs the crop through 
+six different image touch-ups (sharpen, contrast-boost, denoise, brighten shadows, tone down glare, or leave it raw), 
+at two sizes, with two different decoding strategies — up to 24 attempts — and stops at the first one that successfully 
+reads a code. This is why marginal barcodes often still come through.
+
+5. Retry pass for stragglers
+Any well that's still empty after all that gets a second chance: the code nudges the crop around in a small grid of 
+positions near its expected center (in case the well-position estimate was slightly off) and tries the same 24-attempt 
+process at each nudge.
+
+6. Orient and save
+Depending on which of the two IR sensors triggered the capture, the plate could be facing any of 4 ways in the photo 
+(that's what reorient_plate corrects — relabeling A1 to whichever corner it actually landed in). Finally everything 
+gets written out as a CSV: well name, barcode (or blank if truly unreadable, like C12 was).
+
+- OpenCV (cv2) — the image-processing workhorse. Reads the photo, converts it to grayscale, does the blurring/brightness-summing 
+for grid detection, and all the sharpen/contrast/denoise touch-ups tried on each well crop.
+- NumPy — the math underneath OpenCV. Handles the row/column brightness arrays, finding the peak positions, and general array 
+slicing (e.g. cutting the 96 individual well-crops out of the full image).
+- zxing-cpp — the actual barcode decoder. Given a small cropped image, it looks for a DataMatrix pattern and decodes it to 
+text (NUET251169, etc.). This is the only library actually doing the "reading," everything else is getting a clean image 
+ready for it.
+- Pillow (PIL) — used just for saving the captured photo to disk as a PNG file (trigger_capture.py).
+- pyusb — talks to the UK1275 camera over USB (sending capture commands, pulling the raw image bytes off it).
+- pyserial — reads the serial output from the ESP32 microcontroller that runs the IR sensors and LEDs, so the Pi/PC knows 
+the instant a plate is detected and it's time to trigger a capture.
+
+So roughly: pyserial+pyusb get the raw photo off the hardware, Pillow saves it, OpenCV+NumPy figure out where the 96 wells 
+are and clean up each crop, and zxing-cpp does the actual barcode reading.

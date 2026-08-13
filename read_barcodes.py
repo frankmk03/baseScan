@@ -18,28 +18,42 @@ ROWS = "ABCDEFGH"
 COLS = list(range(1, 13))
 
 
+def find_peaks_nms(profile, k, min_distance):
+    """Greedy peak-picking: take the largest remaining value, zero out its
+    neighborhood, repeat until k peaks are found."""
+    profile = profile.copy()
+    peaks = []
+    for _ in range(k):
+        i = int(np.argmax(profile))
+        if profile[i] <= 0:
+            break
+        peaks.append(i)
+        lo, hi = max(0, i - min_distance), min(len(profile), i + min_distance)
+        profile[lo:hi] = -1
+    return np.array(sorted(peaks), dtype=float)
+
+
 def find_grid_centers(gray):
-    """Detect tube ring positions via Hough circles, fit a regular 12x8 grid."""
-    circles = cv2.HoughCircles(
-        gray, cv2.HOUGH_GRADIENT, dp=1, minDist=100,
-        param1=80, param2=30, minRadius=50, maxRadius=120
-    )
-    if circles is None:
-        raise RuntimeError("No circles found — check that the image contains a 96-well plate.")
-    cx = circles[0][:, 0].astype(float)
-    cy = circles[0][:, 1].astype(float)
+    """Locate the 12x8 well grid from row/column brightness projections.
 
-    def fit_regular_grid(values, k):
-        """Fit k evenly-spaced grid lines to detected 1D positions.
-
-        Uses the min/max range as anchors (robust when a few circles are missing
-        from interior positions but outer columns/rows are detected).
-        """
-        spacing = (values.max() - values.min()) / (k - 1)
-        return values.min() + spacing * np.arange(k)
-
-    col_centers = fit_regular_grid(cx, 12)
-    row_centers = fit_regular_grid(cy, 8)
+    Hough circle detection on the tube rims is unreliable here — the fine
+    DataMatrix texture inside each well dominates the edge map, so
+    HoughCircles often lands on noise in the gaps between tubes rather than
+    the tubes themselves, and can miss an entire row/column outright.
+    Wells are reliably brighter than the pitch-black background between
+    them, though, so summing pixel intensity per row/column (after a wide
+    blur that washes out the barcode texture but preserves the coarser
+    well-vs-gap structure) produces a clean periodic profile with one peak
+    per row/column, including at the edges.
+    """
+    h, w = gray.shape
+    blurred = cv2.GaussianBlur(gray.astype(np.float64), (31, 31), 0)
+    row_profile = blurred.sum(axis=1)
+    col_profile = blurred.sum(axis=0)
+    row_centers = find_peaks_nms(row_profile, 8, int(h / 8 * 0.6))
+    col_centers = find_peaks_nms(col_profile, 12, int(w / 12 * 0.6))
+    if len(row_centers) != 8 or len(col_centers) != 12:
+        raise RuntimeError("Could not locate a full 12x8 well grid in the image.")
     return col_centers, row_centers
 
 
