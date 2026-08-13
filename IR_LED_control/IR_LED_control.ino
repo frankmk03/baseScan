@@ -5,7 +5,7 @@
  * Two IR reflectance sensors (phototransistor + emitter pairs, Q1/Q2)
  * feed analog voltages into GPIO34 and GPIO27. When either sensor
  * detects an object, the addressable LED strip on GPIO13 lights up
- * at 70% white brightness. When both sensors are clear, the strip
+ * at 40% white brightness. When both sensors are clear, the strip
  * turns off.
  *
  * ASSUMPTIONS (adjust as needed for your build):
@@ -56,7 +56,7 @@
 #define IR2_ON_THRESHOLD   2075  // GPIO27 must exceed this to trigger detected
 #define IR2_OFF_THRESHOLD  2000  // GPIO27 must drop below this to trigger cleared
 
-#define WHITE_LEVEL    178   // 70% of 255
+#define WHITE_LEVEL    102   // 40% of 255
 #define DEBOUNCE_MS    50    // ignore state changes shorter than this
 #define CALIBRATE_MODE false // set true to print raw ADC values over Serial
 // ------------------------------------------------
